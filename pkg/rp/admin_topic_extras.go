@@ -2,6 +2,7 @@ package rp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -19,32 +20,62 @@ type TopicGroupLag struct {
 // GroupsForTopic lists every consumer group with committed offsets on the
 // given topic, summed across partitions. Returned slice is sorted by lag
 // descending (busiest groups first).
+//
+// kadm.Lag is not used here: it lists offsets for every topic any group
+// touches and aborts on the first one the principal cannot describe. Only
+// the requested topic's offsets are listed instead.
 func (a *Admin) GroupsForTopic(ctx context.Context, topic string) ([]TopicGroupLag, error) {
-	lags, err := a.AllGroupLags(ctx)
+	listed, err := a.cl.ListGroups(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("kadm list groups: %w", err)
 	}
-	byGroup := map[string]*TopicGroupLag{}
-	for _, l := range lags {
-		if l.Topic != topic && l.Err == nil {
-			continue
-		}
-		entry, ok := byGroup[l.Group]
-		if !ok {
-			entry = &TopicGroupLag{Group: l.Group}
-			byGroup[l.Group] = entry
-		}
-		if l.Err != nil && entry.Err == nil {
-			entry.Err = l.Err
-			continue
-		}
-		entry.Lag += l.Lag
+	names := listed.Groups()
+	if len(names) == 0 {
+		return nil, nil
 	}
 
-	out := make([]TopicGroupLag, 0, len(byGroup))
-	for _, v := range byGroup {
-		out = append(out, *v)
+	// Partial shard failures leave the failed groups out of the result,
+	// matching what kadm.Lag does.
+	var se *kadm.ShardErrors
+	described, err := a.cl.DescribeGroups(ctx, names...)
+	if err != nil && (!errors.As(err, &se) || se.AllFailed) {
+		return nil, fmt.Errorf("kadm describe groups: %w", err)
 	}
+	fetched := a.cl.FetchManyOffsets(ctx, names...)
+	starts, err := a.cl.ListStartOffsets(ctx, topic)
+	if err != nil && !errors.As(err, &se) {
+		return nil, fmt.Errorf("kadm list start offsets: %w", err)
+	}
+	ends, err := a.cl.ListEndOffsets(ctx, topic)
+	if err != nil && !errors.As(err, &se) {
+		return nil, fmt.Errorf("kadm list end offsets: %w", err)
+	}
+
+	var out []TopicGroupLag
+	for _, g := range described.Sorted() {
+		if g.Err != nil {
+			out = append(out, TopicGroupLag{
+				Group: g.Group,
+				Err:   fmt.Errorf("describe group: %w", g.Err),
+			})
+			continue
+		}
+		f := fetched[g.Group]
+		if f.Err != nil {
+			out = append(out, TopicGroupLag{
+				Group: g.Group,
+				Err:   fmt.Errorf("fetch offsets: %w", f.Err),
+			})
+			continue
+		}
+		lag := kadm.CalculateGroupLagWithStartOffsets(g, f.Fetched, starts, ends)
+		tl, ok := lag.TotalByTopic()[topic]
+		if !ok {
+			continue
+		}
+		out = append(out, TopicGroupLag{Group: g.Group, Lag: tl.Lag})
+	}
+
 	sort.Slice(out, func(i, j int) bool { return out[i].Lag > out[j].Lag })
 	return out, nil
 }
